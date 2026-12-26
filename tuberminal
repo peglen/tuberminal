@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""tuberminal: search and watch YouTube from the Kitty terminal."""
+import os
+import subprocess
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+CACHE = Path.home() / ".cache" / "tuberminal"
+RESULTS = 20
+
+# Start mpv detached, so the list stays on screen
+PLAY = ("setsid -f mpv --force-window=immediate "
+        "--ytdl-format='bv*[height<=1080]+ba/b' "
+        "'https://www.youtube.com/watch?v='{1} >/dev/null 2>&1")
+
+PREVIEW = r'''
+f="$TUBERMINAL_CACHE"/{1}.hd.jpg
+[ -s "$f" ] || {
+  u="https://i.ytimg.com/vi/"{1}
+  { curl -sfL "$u/hq720.jpg" -o "$f.$$" || curl -sfL "$u/mqdefault.jpg" -o "$f.$$"; } && mv "$f.$$" "$f"
+}
+kitten icat --clear --transfer-mode=memory --stdin=no --unicode-placeholder --scale-up \
+  --place="${FZF_PREVIEW_COLUMNS}x$((FZF_PREVIEW_LINES - 5))@0x0" "$f" | sed '$d' | sed $'$s/$/\e[m/'
+printf '\n%s\n%s  %s\n' {4} {3} {2}
+'''
+
+
+def fetch(video_id):
+    path = CACHE / f"{video_id}.hd.jpg"
+    if path.exists():
+        return
+    for name in ("hq720", "mqdefault"):
+        try:
+            url = f"https://i.ytimg.com/vi/{video_id}/{name}.jpg"
+            data = urllib.request.urlopen(url, timeout=5).read()
+            tmp = path.with_suffix(".part")
+            tmp.write_bytes(data)
+            tmp.replace(path)
+            return
+        except OSError:
+            pass  # try the smaller one
+
+
+def search(query):
+    """Stream results into fzf. Enter plays, Esc leaves."""
+    fields = "\t".join(["%(id)s", "%(duration_string|)s", "%(channel|)s", "%(title)s"])
+    ytdlp = subprocess.Popen(
+        ["yt-dlp", "--flat-playlist", "--no-warnings", "--print", fields,
+         f"ytsearch{RESULTS}:{query}"],
+        stdout=subprocess.PIPE, text=True)
+    fzf = subprocess.Popen(
+        ["fzf", "--delimiter=\t", "--with-nth=4", "--with-shell=bash -c",
+         "--preview", PREVIEW, "--preview-window=up,70%",
+         "--bind=enter:execute-silent(" + PLAY + ")",
+         "--header=Enter: play   Esc: new search"],
+        stdin=subprocess.PIPE, text=True,
+        env={**os.environ, "TUBERMINAL_CACHE": str(CACHE)})
+
+    pool = ThreadPoolExecutor(max_workers=8)
+    try:
+        for line in ytdlp.stdout:
+            pool.submit(fetch, line.split("\t", 1)[0])
+            fzf.stdin.write(line)
+            fzf.stdin.flush()
+        fzf.stdin.close()
+    except BrokenPipeError:
+        pass  # picked before the search finished
+    fzf.wait()
+    ytdlp.terminate()
+    pool.shutdown(wait=False, cancel_futures=True)
+
+
+def main():
+    CACHE.mkdir(parents=True, exist_ok=True)
+    query = " ".join(sys.argv[1:])
+    while True:
+        query = query or input("Search (empty to quit): ").strip()
+        if not query:
+            return
+        search(query)
+        query = ""
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print()
