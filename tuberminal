@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """tuberminal: search and watch YouTube from the Kitty terminal."""
 import os
+import readline
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -26,6 +28,26 @@ kitten icat --clear --transfer-mode=memory --stdin=no --unicode-placeholder --sc
 printf '\n%s\n%s  %s\n' {4} {3} {2}
 '''
 
+BANNER = r"""
+████████╗██╗   ██╗██████╗ ███████╗██████╗ ███╗   ███╗██╗███╗   ██╗ █████╗ ██╗
+╚══██╔══╝██║   ██║██╔══██╗██╔════╝██╔══██╗████╗ ████║██║████╗  ██║██╔══██╗██║
+   ██║   ██║   ██║██████╔╝█████╗  ██████╔╝██╔████╔██║██║██╔██╗ ██║███████║██║
+   ██║   ██║   ██║██╔══██╗██╔══╝  ██╔══██╗██║╚██╔╝██║██║██║╚██╗██║██╔══██║██║
+   ██║   ╚██████╔╝██████╔╝███████╗██║  ██║██║ ╚═╝ ██║██║██║ ╚████║██║  ██║███████╗
+   ╚═╝    ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═╝  ╚═╝╚══════╝
+"""
+
+
+def start_screen():
+    cols, rows = shutil.get_terminal_size()
+    art = BANNER.strip("\n").splitlines()
+    left = " " * max((cols - max(map(len, art))) // 2, 0)
+    print("\033[2J\033[H", end="")  # clear the screen
+    print("\n" * max((rows - len(art) - 3) // 2, 0), end="")
+    for line in art:
+        print(f"{left}\033[1;32m{line}\033[0m")
+    print()
+    return input(f"{left}Search: ").strip().lstrip("/")
 
 def fetch(video_id):
     path = CACHE / f"{video_id}.hd.jpg"
@@ -54,7 +76,8 @@ def search(query):
         ["fzf", "--delimiter=\t", "--with-nth=4", "--with-shell=bash -c",
          "--preview", PREVIEW, "--preview-window=up,70%",
          "--bind=enter:execute-silent(" + PLAY + ")",
-         "--header=Enter: play   Esc: new search"],
+         "--bind=/:abort",
+         "--header=Enter: play   /: new search"],
         stdin=subprocess.PIPE, text=True,
         env={**os.environ, "TUBERMINAL_CACHE": str(CACHE)})
 
@@ -76,7 +99,7 @@ def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     query = " ".join(sys.argv[1:])
     while True:
-        query = query or input("Search (empty to quit): ").strip()
+        query = query or start_screen()
         if not query:
             return
         search(query)
