@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
 """tuberminal: search and watch YouTube from the Kitty terminal."""
 import os
+import fcntl
+import struct
+import time
 import readline
 import shutil
 import subprocess
+import json
+import re
 import sys
+import select
+import termios
+import textwrap
+import threading
+import tty
+import unicodedata
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,21 +23,6 @@ from pathlib import Path
 CACHE = Path.home() / ".cache" / "tuberminal"
 RESULTS = 20
 
-# Start mpv detached, so the list stays on screen
-PLAY = ("setsid -f mpv --force-window=immediate "
-        "--ytdl-format='bv*[height<=1080]+ba/b' "
-        "'https://www.youtube.com/watch?v='{1} >/dev/null 2>&1")
-
-PREVIEW = r'''
-f="$TUBERMINAL_CACHE"/{1}.hd.jpg
-[ -s "$f" ] || {
-  u="https://i.ytimg.com/vi/"{1}
-  { curl -sfL "$u/hq720.jpg" -o "$f.$$" || curl -sfL "$u/mqdefault.jpg" -o "$f.$$"; } && mv "$f.$$" "$f"
-}
-kitten icat --clear --transfer-mode=memory --stdin=no --unicode-placeholder --scale-up \
-  --place="${FZF_PREVIEW_COLUMNS}x$((FZF_PREVIEW_LINES - 5))@0x0" "$f" | sed '$d' | sed $'$s/$/\e[m/'
-printf '\n%s\n%s  %s\n' {4} {3} {2}
-'''
 
 BANNER = r"""
 ████████╗██╗   ██╗██████╗ ███████╗██████╗ ███╗   ███╗██╗███╗   ██╗ █████╗ ██╗
@@ -53,7 +49,7 @@ def fetch(video_id):
     path = CACHE / f"{video_id}.hd.jpg"
     if path.exists():
         return
-    for name in ("hq720", "mqdefault"):
+    for name in ("mqdefault",):
         try:
             url = f"https://i.ytimg.com/vi/{video_id}/{name}.jpg"
             data = urllib.request.urlopen(url, timeout=5).read()
@@ -65,35 +61,223 @@ def fetch(video_id):
             pass  # try the smaller one
 
 
-def search(query):
-    """Stream results into fzf. Enter plays, Esc leaves."""
-    fields = "\t".join(["%(id)s", "%(duration_string|)s", "%(channel|)s", "%(title)s"])
-    ytdlp = subprocess.Popen(
-        ["yt-dlp", "--flat-playlist", "--no-warnings", "--print", fields,
-         f"ytsearch{RESULTS}:{query}"],
-        stdout=subprocess.PIPE, text=True)
-    fzf = subprocess.Popen(
-        ["fzf", "--delimiter=\t", "--with-nth=4", "--with-shell=bash -c",
-         "--preview", PREVIEW, "--preview-window=up,70%",
-         "--bind=enter:execute-silent(" + PLAY + ")",
-         "--bind=/:abort",
-         "--header=Enter: play   /: new search"],
-        stdin=subprocess.PIPE, text=True,
-        env={**os.environ, "TUBERMINAL_CACHE": str(CACHE)})
+def clear():
+    subprocess.run(["kitten", "icat", "--clear", "--stdin=no"])
+    print("\033[2J\033[H", end="", flush=True)
 
-    pool = ThreadPoolExecutor(max_workers=8)
+
+def play(video_id):
+    subprocess.Popen(
+        ["mpv", "--force-window=immediate", "--ytdl-format=bv*[height<=1080]+ba/b",
+         f"https://www.youtube.com/watch?v={video_id}"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def short(n):
+    for unit, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if n >= size:
+            return f"{n / size:.1f}".removesuffix(".0") + unit
+    return str(int(n))
+
+
+def age(stamp):
+    if not stamp:
+        return ""
+    days = (time.time() - stamp) / 86400
+    for name, size in (("year", 365), ("month", 30), ("week", 7), ("day", 1)):
+        if days >= size:
+            n = int(days // size)
+            return f"{n} {name}{'s' if n > 1 else ''} ago"
+    return "today"
+
+
+def fit(text, width):
+    """Cut text to a number of terminal columns."""
+    out, used = "", 0
+    for c in text:
+        used += 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used > width:
+            break
+        out += c
+    return out
+
+
+def details(video):
+    """Channel, views and age, each in its own colour."""
+    parts = [("36", video["channel"]), ("37", video["length"]),
+        ("32", short(video["views"]) + " views"), ("33", age(video["stamp"]))]
+    return " · ".join(f"\033[{c}m{t}\033[0m" for c, t in parts if t)
+
+
+def put(row, col, text):
+    print(f"\033[{row};{col}H{text}", end="")
+
+
+def describe(video):
+    """Read the description from the video page; use yt-dlp if that fails."""
+    url = f"https://www.youtube.com/watch?v={video['id']}"
     try:
-        for line in ytdlp.stdout:
-            pool.submit(fetch, line.split("\t", 1)[0])
-            fzf.stdin.write(line)
-            fzf.stdin.flush()
-        fzf.stdin.close()
-    except BrokenPipeError:
-        pass  # picked before the search finished
-    fzf.wait()
-    ytdlp.terminate()
-    pool.shutdown(wait=False, cancel_futures=True)
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"})
+        page = urllib.request.urlopen(request, timeout=5).read().decode("utf-8", "replace")
+        found = re.search(r'"shortDescription":("(?:\\.|[^"\\])*")', page)
+        text = json.loads(found.group(1))
+    except (OSError, AttributeError, ValueError):
+        text = subprocess.run(
+            ["yt-dlp", "--no-warnings", "--skip-download", "--print",
+             "%(description|)s", url],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+    video["description"] = text.strip() or "No description."
 
+def box(x, width, height, title, active):
+    """Draw a box and blank its inside, so old text is painted over."""
+    top = f"─ {title} "
+    color = "\033[32m" if active else "\033[90m"
+    put(1, x, f"{color}╭{top}{'─' * (width - 2 - len(top))}╮")
+    for row in range(2, height):
+        put(row, x, f"{color}│\033[0m{' ' * (width - 2)}{color}│")
+    put(height, x, f"{color}╰{'─' * (width - 2)}╯\033[0m")
+
+
+def render(query, videos, selected, focus, scroll, shown):
+    """Redraw in place. The image is only sent again when it changes."""
+    cols, rows = shutil.get_terminal_size()
+    print("\033[?2026h", end="")  # show the whole frame at once
+    if shown.get("size") != (cols, rows):
+        clear()
+        shown.clear()
+        shown["size"] = (cols, rows)
+    left = cols * 45 // 100
+    box(1, left, rows - 1, fit(f"Tuberminal: {query}", left - 6), focus == 0)
+    box(left + 1, cols - left, rows - 1, "Preview", focus == 1)
+    visible = max((rows - 3) // 3, 1)
+    first = selected // visible * visible
+    for i, video in enumerate(videos[first:first + visible], first):
+        row = 2 + (i - first) * 3
+        mark = "\033[1;32m ▶ \033[0m" if i == selected else f"{i + 1:>2} "
+        bold = "\033[1m" if i == selected else ""
+        put(row, 3, f"{mark}{bold}{fit(video['title'], left - 7)}\033[0m")
+        plain = dict(video, channel=fit(video["channel"], max(left - 45, 8)))
+        put(row + 1, 6, details(plain))
+    put(rows, 1, "\033[2K" + fit(
+        "Tab switch panel · j/k or wheel move · Enter play · / or q new search", cols - 1))
+
+    image = None
+    if videos:
+        video = videos[selected]
+        x, width = left + 3, cols - left - 4
+        height = max(rows // 4, 4)  # thumbnail rows: smaller number, smaller image
+        path = CACHE / f"{video['id']}.hd.jpg"
+        if path.exists():
+            image = (str(path), f"{width}x{height}@{x - 1}x1")
+        row = height + 3
+        for line in textwrap.wrap(video["title"], width)[:2]:
+            put(row, x, f"\033[1m{fit(line, width)}\033[0m")
+            row += 1
+        put(row, x, details(video))
+        put(row + 2, x, "\033[1;35mDescription:\033[0m")
+        row += 3
+        lines = []
+        for paragraph in (video.get("description") or "Loading...").splitlines():
+            lines += textwrap.wrap(paragraph, width) or [""]
+        space = max(rows - 1 - row, 1)
+        scroll = min(scroll, max(len(lines) - space, 0))
+        for line in lines[scroll:scroll + space]:
+            put(row, x, fit(line, width))
+            row += 1
+    sys.stdout.flush()
+
+    if image != shown.get("image"):
+        command = ["kitten", "icat", "--clear", "--stdin=no"]
+        if image:
+            command += ["--transfer-mode=memory", "--scale-up", "--align=left",
+                        f"--place={image[1]}", image[0]]
+        subprocess.run(command)
+        shown["image"] = image
+    print("\033[?2026l", end="", flush=True)
+    return scroll
+
+
+def search(query):
+    """List on the left, preview on the right."""
+    clear()
+    ytdlp = subprocess.Popen(
+        ["yt-dlp", "--flat-playlist", "--no-warnings",
+         "--extractor-args", "youtubetab:approximate_date", "--print",
+         "%(id)s\t%(duration_string|)s\t%(channel|)s\t"
+         "%(view_count|0)s\t%(timestamp|0)s\t%(title)s",
+         "ytsearch20:" + query],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    videos = []
+    pool = ThreadPoolExecutor(max_workers=8)
+
+    def load():
+        for line in ytdlp.stdout:
+            vid, length, channel, views, stamp, title = line.rstrip("\n").split("\t", 5)
+            videos.append({"id": vid, "length": length, "channel": channel,
+                           "views": float(views), "stamp": float(stamp), "title": title})
+            pool.submit(fetch, vid)  # download without waiting
+
+    threading.Thread(target=load, daemon=True).start()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    selected, digits, typed, drawn = 0, "", 0.0, None
+    focus, scroll, shown = 0, 0, {}  # focus: 0 = list, 1 = preview
+    try:
+        tty.setcbreak(fd)
+        print("\033[?25l", end="")  # hide the cursor
+        while True:
+            video = videos[selected] if videos else {}
+            ready = bool(video) and (CACHE / f"{video['id']}.hd.jpg").exists()
+            state = (len(videos), selected, video.get("description"), ready,
+                     shutil.get_terminal_size(), focus, scroll)
+            if state != drawn:
+                scroll = render(query, videos, selected, focus, scroll, shown)
+                drawn = state
+            if not select.select([fd], [], [], 0.1)[0]:
+                # load this description and the next one ahead of time
+                for near in videos[selected:selected + 2]:
+                    if "description" not in near:
+                        near["description"] = None
+                        threading.Thread(target=describe, args=(near,), daemon=True).start()
+                continue
+            key = os.read(fd, 32).decode(errors="ignore")
+            last = max(len(videos) - 1, 0)
+            if key in ("q", "/", "\x1b"):
+                return True
+            if key == "\t":
+                focus = 1 - focus
+                continue
+            up = key.count("\x1b[A") + (key == "k")
+            down = key.count("\x1b[B") + (key == "j")
+            if focus == 1 and (up or down):
+                scroll = max(scroll + down - up, 0)
+                continue
+            before = selected
+            if up or down:
+                selected = max(min(selected + down - up, last), 0)
+            elif key == "g":
+                selected = 0
+            elif key == "G":
+                selected = last
+            elif key.isdecimal():
+                digits = digits + key if time.time() - typed < 1 else key
+                typed = time.time()
+                if not 1 <= int(digits) <= len(videos):
+                    digits = key
+                if 1 <= int(digits) <= len(videos):
+                    selected = int(digits) - 1
+            elif key in ("\n", "\r") and videos:
+                play(videos[selected]["id"])
+            if selected != before:
+                scroll = 0  # new video, start at the top
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        print("\033[?25h", end="")
+        clear()
+        ytdlp.terminate()
+        pool.shutdown(wait=False, cancel_futures=True)
 
 def main():
     CACHE.mkdir(parents=True, exist_ok=True)
@@ -105,9 +289,11 @@ def main():
         search(query)
         query = ""
 
-
 if __name__ == "__main__":
+    print("\033[?1049h", end="")  # separate screen, like nvim
     try:
         main()
     except (KeyboardInterrupt, EOFError):
-        print()
+        pass
+    finally:
+        print("\033[?1049l", end="", flush=True)
