@@ -6,6 +6,7 @@ import struct
 import time
 import readline
 import shutil
+import signal
 import subprocess
 import json
 import re
@@ -290,6 +291,7 @@ def main():
         query = ""
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTSTP, signal.SIG_IGN)  # ignore Ctrl+Z
     print("\033[?1049h", end="")  # separate screen, like nvim
     try:
         main()
