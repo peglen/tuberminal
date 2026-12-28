@@ -131,17 +131,17 @@ def describe(video):
             stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
     video["description"] = text.strip() or "No description."
 
-def box(x, width, height, title, active):
+def box(x, top, width, bottom, title, active):
     """Draw a box and blank its inside, so old text is painted over."""
-    top = f"─ {title} "
+    label = f"─ {title} " if title else ""
     color = "\033[32m" if active else "\033[90m"
-    put(1, x, f"{color}╭{top}{'─' * (width - 2 - len(top))}╮")
-    for row in range(2, height):
+    put(top, x, f"{color}╭{label}{'─' * (width - 2 - len(label))}╮")
+    for row in range(top + 1, bottom):
         put(row, x, f"{color}│\033[0m{' ' * (width - 2)}{color}│")
-    put(height, x, f"{color}╰{'─' * (width - 2)}╯\033[0m")
+    put(bottom, x, f"{color}╰{'─' * (width - 2)}╯\033[0m")
 
 
-def render(query, videos, selected, focus, scroll, shown):
+def render(query, videos, selected, focus, scroll, shown, typing):
     """Redraw in place. The image is only sent again when it changes."""
     cols, rows = shutil.get_terminal_size()
     print("\033[?2026h", end="")  # show the whole frame at once
@@ -150,19 +150,24 @@ def render(query, videos, selected, focus, scroll, shown):
         shown.clear()
         shown["size"] = (cols, rows)
     left = cols * 45 // 100
-    box(1, left, rows - 1, fit(f"Tuberminal: {query}", left - 6), focus == 0)
-    box(left + 1, cols - left, rows - 1, "Preview", focus == 1)
-    visible = max((rows - 3) // 3, 1)
+    text = query if typing is None else typing + "▏"
+    width = max(cols // 2, 30)
+    x = (cols - width) // 2 + 1
+    box(x, 1, width, 3, "", typing is not None)
+    put(2, x + 2, "> " + fit(text, width - 6))
+    box(1, 4, left, rows - 1, "Videos", typing is None and focus == 0)
+    box(left + 1, 4, cols - left, rows - 1, "Preview", typing is None and focus == 1)
+    visible = max((rows - 6) // 3, 1)
     first = selected // visible * visible
     for i, video in enumerate(videos[first:first + visible], first):
-        row = 2 + (i - first) * 3
+        row = 5 + (i - first) * 3
         mark = "\033[1;32m ▶ \033[0m" if i == selected else f"{i + 1:>2} "
         bold = "\033[1m" if i == selected else ""
         put(row, 3, f"{mark}{bold}{fit(video['title'], left - 7)}\033[0m")
         plain = dict(video, channel=fit(video["channel"], max(left - 45, 8)))
         put(row + 1, 6, details(plain))
     put(rows, 1, "\033[2K" + fit(
-        "Tab switch panel · j/k or wheel move · Enter play · / or q new search", cols - 1))
+        "Tab switch panel · j/k or wheel move · Enter play · / search · q home", cols - 1))
 
     image = None
     if videos:
@@ -171,8 +176,8 @@ def render(query, videos, selected, focus, scroll, shown):
         height = max(rows // 4, 4)  # thumbnail rows: smaller number, smaller image
         path = CACHE / f"{video['id']}.hd.jpg"
         if path.exists():
-            image = (str(path), f"{width}x{height}@{x - 1}x1")
-        row = height + 3
+            image = (str(path), f"{width}x{height}@{x - 1}x4")
+        row = height + 6
         for line in textwrap.wrap(video["title"], width)[:2]:
             put(row, x, f"\033[1m{fit(line, width)}\033[0m")
             row += 1
@@ -203,28 +208,34 @@ def render(query, videos, selected, focus, scroll, shown):
 def search(query):
     """List on the left, preview on the right."""
     clear()
-    ytdlp = subprocess.Popen(
-        ["yt-dlp", "--flat-playlist", "--no-warnings",
-         "--extractor-args", "youtubetab:approximate_date", "--print",
-         "%(id)s\t%(duration_string|)s\t%(channel|)s\t"
-         "%(view_count|0)s\t%(timestamp|0)s\t%(title)s",
-         "ytsearch20:" + query],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
-    videos = []
     pool = ThreadPoolExecutor(max_workers=8)
 
-    def load():
-        for line in ytdlp.stdout:
-            vid, length, channel, views, stamp, title = line.rstrip("\n").split("\t", 5)
-            videos.append({"id": vid, "length": length, "channel": channel,
-                           "views": float(views), "stamp": float(stamp), "title": title})
-            pool.submit(fetch, vid)  # download without waiting
+    def start(words):
+        process = subprocess.Popen(
+            ["yt-dlp", "--flat-playlist", "--no-warnings",
+             "--extractor-args", "youtubetab:approximate_date", "--print",
+             "%(id)s\t%(duration_string|)s\t%(channel|)s\t"
+             "%(view_count|0)s\t%(timestamp|0)s\t%(title)s",
+             "ytsearch20:" + words],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+        found = []
 
-    threading.Thread(target=load, daemon=True).start()
+        def load():
+            for line in process.stdout:
+                vid, length, channel, views, stamp, title = line.rstrip("\n").split("\t", 5)
+                found.append({"id": vid, "length": length, "channel": channel,
+                              "views": float(views), "stamp": float(stamp), "title": title})
+                pool.submit(fetch, vid)  # download without waiting
+
+        threading.Thread(target=load, daemon=True).start()
+        return process, found
+
+    ytdlp, videos = start(query)
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     selected, digits, typed, drawn = 0, "", 0.0, None
     focus, scroll, shown = 0, 0, {}  # focus: 0 = list, 1 = preview
+    typing = None  # text in the search bar while editing
     try:
         tty.setcbreak(fd)
         print("\033[?25l", end="")  # hide the cursor
@@ -232,10 +243,16 @@ def search(query):
             video = videos[selected] if videos else {}
             ready = bool(video) and (CACHE / f"{video['id']}.hd.jpg").exists()
             state = (len(videos), selected, video.get("description"), ready,
-                     shutil.get_terminal_size(), focus, scroll)
+                     shutil.get_terminal_size(), focus, scroll, typing)
             if state != drawn:
-                scroll = render(query, videos, selected, focus, scroll, shown)
+                scroll = render(query, videos, selected, focus, scroll, shown, typing)
                 drawn = state
+
+            frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+            loading = f"\033[1;32m{frames[int(time.time() * 10) % 10]} Searching.....\033[0m"
+            put(2, 3, loading if ytdlp.poll() is None else " " * 16)
+            sys.stdout.flush()
+
             if not select.select([fd], [], [], 0.1)[0]:
                 # load this description and the next one ahead of time
                 for near in videos[selected:selected + 2]:
@@ -245,7 +262,27 @@ def search(query):
                 continue
             key = os.read(fd, 32).decode(errors="ignore")
             last = max(len(videos) - 1, 0)
-            if key in ("q", "/", "\x1b"):
+            if typing is not None:  # keys go into the search bar
+                if key == "\x1b":
+                    typing = None
+                elif key in ("\n", "\r"):
+                    if typing.strip():
+                        ytdlp.terminate()
+                        query = typing.strip()
+                        ytdlp, videos = start(query)
+                        selected, scroll, focus = 0, 0, 0
+                    typing = None
+                elif key in ("\x7f", "\b"):
+                    typing = typing[:-1]
+                elif key == "\x15":  # Ctrl+U
+                    typing = ""
+                elif key.isprintable():
+                    typing += key
+                continue
+            if key == "/":
+                typing = query
+                continue
+            if key in ("q", "\x1b"):
                 return True
             if key == "\t":
                 focus = 1 - focus
@@ -279,6 +316,7 @@ def search(query):
         clear()
         ytdlp.terminate()
         pool.shutdown(wait=False, cancel_futures=True)
+
 
 def main():
     CACHE.mkdir(parents=True, exist_ok=True)
