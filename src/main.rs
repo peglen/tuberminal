@@ -234,6 +234,80 @@ fn direct(words: &str, thumbs: &mpsc::Sender<String>) -> (Option<Child>, Videos)
     (Some(child), videos)
 }
 
+// ---------- recommendations and subscriptions (all through curl) ----------
+
+fn subscriptions() -> Vec<String> {
+    let saved = read_json("subs.json");
+    saved.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect()
+}
+
+/// Subscribe to a channel, or unsubscribe. Returns true if now subscribed.
+fn subscribe(channel: &str) -> bool {
+    let mut subs = subscriptions();
+    let had = subs.iter().any(|c| c == channel);
+    subs.retain(|c| c != channel);
+    if !had {
+        subs.push(channel.to_string());
+    }
+    write_json("subs.json", &json!(subs));
+    !had
+}
+
+/// Run several searches at once and add results as each one answers.
+/// With a channel name, only that channel's videos are kept.
+fn feed(queries: Vec<(String, Option<String>)>, skip: Vec<String>, thumbs: &mpsc::Sender<String>) -> Videos {
+    let videos = Videos::default();
+    for (words, channel) in queries {
+        let (found, skip, thumbs) = (videos.clone(), skip.clone(), thumbs.clone());
+        thread::spawn(move || {
+            let Ok(reply) = request(&words).output() else { return };
+            let wanted = parse(&reply.stdout).unwrap_or_default().into_iter()
+                .filter(|v| channel.as_ref().map_or(true, |c| &v.channel == c))
+                .filter(|v| !skip.contains(&v.id))
+                .take(8);
+            for video in wanted {
+                let mut list = found.lock().unwrap();
+                if !list.iter().any(|v| v.id == video.id) {
+                    let _ = thumbs.send(video.id.clone());
+                    list.push(video);
+                }
+            }
+        });
+    }
+    videos
+}
+
+/// Search for things like what you watched, liked and subscribed to.
+fn recommend(thumbs: &mpsc::Sender<String>) -> Videos {
+    let history = load_list("history.json");
+    let liked = load_list("liked.json");
+    let subs = subscriptions();
+    let mut at = (now() * 1000.0) as usize; // changes the picks each time
+    let mut queries = Vec::new();
+    for _ in 0..3 {
+        if !history.is_empty() {
+            queries.push((history[at % history.len().min(20)].title.clone(), None));
+            at += 7;
+        }
+    }
+    if !liked.is_empty() {
+        queries.push((liked[at % liked.len()].channel.clone(), None));
+    }
+    if !subs.is_empty() {
+        let name = subs[at % subs.len()].clone();
+        queries.push((name.clone(), Some(name)));
+    }
+    if queries.is_empty() {
+        queries.push(("popular videos".into(), None));
+    }
+    feed(queries, history.into_iter().map(|v| v.id).collect(), thumbs)
+}
+
+fn subscription_feed(thumbs: &mpsc::Sender<String>) -> Videos {
+    let queries = subscriptions().into_iter().map(|c| (c.clone(), Some(c))).collect();
+    feed(queries, Vec::new(), thumbs)
+}
+
 /// Start listing; results are added to the list as yt-dlp prints them.
 fn start(words: &str, thumbs: &mpsc::Sender<String>) -> (Option<Child>, Videos) {
     if words != ":random" {
@@ -395,11 +469,11 @@ fn frame(x: usize, top: usize, width: usize, bottom: usize, color: &str) {
 // ---------- screen ----------
 
 #[derive(PartialEq, Clone, Copy)]
-enum Page { Search, Home, History, Liked, Playlist, Settings }
+enum Page { Search, Home, History, Liked, Playlist, Subs, Settings }
 
-const MENU: [(Page, &str, &str); 6] = [
+const MENU: [(Page, &str, &str); 7] = [
     (Page::Search, "⌕", "Search"), (Page::Home, "⌂", "Home"), (Page::History, "◷", "History"),
-    (Page::Liked, "♥", "Liked"), (Page::Playlist, "≡", "Playlists"), (Page::Settings, "⚙", "Settings"),
+    (Page::Liked, "♥", "Liked"), (Page::Playlist, "≡", "Playlists"), (Page::Subs, "★", "Subs"), (Page::Settings, "⚙", "Settings"),
 ];
 
 struct App {
@@ -444,7 +518,8 @@ impl App {
         match page {
             Page::Search if !self.query.is_empty() => self.run(),
             Page::Search => self.typing = Some(String::new()),
-            Page::Home => (self.process, self.videos) = start(":random", &self.thumbs),
+            Page::Home => self.videos = recommend(&self.thumbs),
+            Page::Subs => self.videos = subscription_feed(&self.thumbs),
             Page::Settings => {}
             _ => {
                 let name = match page {
@@ -643,8 +718,10 @@ fn enter(app: &mut App, words: String) -> bool {
     if let Some(Ok(n)) = words.strip_prefix(':').map(str::parse::<usize>) {
         app.selected = n.saturating_sub(1).min(videos.len().saturating_sub(1));
         app.scroll = 0;
-    } else if words == ":random" {
+    } else if words == ":random" || words == ":recommend" {
         app.open(Page::Home);
+    } else if words == ":subs" {
+        app.open(Page::Subs);
     } else if words.starts_with(':') {
         if let Some(v) = videos.get(app.selected) {
             let url = format!("https://www.youtube.com/watch?v={}", v.id);
@@ -714,6 +791,13 @@ fn handle(app: &mut App, k: KeyEvent, digits: &mut (String, Instant)) -> bool {
         KeyCode::Char('l') => app.open(Page::Liked),
         KeyCode::Char('p') => app.open(Page::Playlist),
         KeyCode::Char('s') => app.open(Page::Settings),
+        KeyCode::Char('c') => app.open(Page::Subs),
+        KeyCode::Char('S') => {
+            if let Some(v) = current {
+                let added = subscribe(&v.channel);
+                app.message = format!("{} {}", if added { "Subscribed to" } else { "Unsubscribed from" }, v.channel);
+            }
+        }
         KeyCode::Char('L') | KeyCode::Char('a') => {
             if let Some(v) = current {
                 let (file, name) = if k.code == KeyCode::Char('L') { ("liked.json", "Liked") } else { ("playlist.json", "playlist") };
